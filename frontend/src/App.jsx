@@ -12,7 +12,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [activeTab, setActiveTab] = useState('overview');
 
-  const API_URL = "https://slack-pm-dashboard.onrender.com/api";
+  const API_URL = import.meta.env.VITE_API_URL || "https://slack-pm-dashboard.onrender.com/api";
 
   const fetchReviews = async () => {
     try {
