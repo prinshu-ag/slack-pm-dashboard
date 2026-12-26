@@ -1,9 +1,12 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useMemo } from 'react';
 import axios from 'axios';
 import { PieChart, Pie, Cell, Tooltip, Legend, BarChart, Bar, XAxis, YAxis, ResponsiveContainer } from 'recharts';
 import { Trash2, Send, Upload, RefreshCw, MessageSquare, Hash, Smile, Activity, BarChart2, List, Download, Search, Database, FileText } from 'lucide-react';
 
 export default function App() {
+  const [accessKey, setAccessKey] = useState('');
+  const [keyInput, setKeyInput] = useState('');
+  const [authError, setAuthError] = useState('');
   const [reviews, setReviews] = useState([]);
   const [inputText, setInputText] = useState("");
   const [file, setFile] = useState(null);
@@ -14,25 +17,54 @@ export default function App() {
 
   const API_URL = import.meta.env.VITE_API_URL || "https://slack-pm-dashboard.onrender.com/api";
 
+  // The operator supplies the key at runtime; never put it in VITE_* or browser storage.
+  const api = useMemo(() => {
+    const instance = axios.create({ headers: { Authorization: `Bearer ${accessKey}` } });
+    instance.interceptors.response.use(response => response, error => {
+      if (error.response?.status === 401) {
+        setAccessKey(''); setReviews([]); setAuthError('Access expired or invalid. Enter the operator key.');
+      }
+      return Promise.reject(error);
+    });
+    return instance;
+  }, [accessKey]);
+
+  const unlock = async (event) => {
+    event.preventDefault();
+    setAuthError('');
+    setLoading(true);
+    try {
+      const response = await axios.get(`${API_URL}/reviews`, {
+        headers: { Authorization: `Bearer ${keyInput}` },
+      });
+      setReviews(response.data.reviews || []);
+      setAccessKey(keyInput); setKeyInput('');
+    } catch {
+      setAuthError('Unable to unlock. Check the key and backend configuration.');
+      setKeyInput('');
+    } finally { setLoading(false); }
+  };
+  const lock = () => {
+    setAccessKey(''); setKeyInput(''); setReviews([]); setInputText(''); setFile(null);
+    setSearchQuery(''); setActiveFilter(null);
+  };
+
   const fetchReviews = async () => {
     try {
-      const res = await axios.get(`${API_URL}/reviews`);
+      const res = await api.get(`${API_URL}/reviews`);
       setReviews(res.data.reviews || []);
     } catch (err) {
-      console.error("Error fetching reviews:", err);
+      console.error("Unable to fetch reviews.");
     }
   };
 
-  useEffect(() => {
-    fetchReviews();
-  }, []);
 
   const handleSingleSubmit = async (e) => {
     e.preventDefault();
     if (!inputText.trim()) return;
     setLoading(true);
     try {
-      await axios.post(`${API_URL}/analyze`, { text: inputText });
+      await api.post(`${API_URL}/analyze`, { text: inputText });
       setInputText("");
       await fetchReviews();
     } catch (err) {
@@ -49,7 +81,7 @@ export default function App() {
 
     setLoading(true);
     try {
-      const res = await axios.post(`${API_URL}/upload-csv`, formData, {
+      const res = await api.post(`${API_URL}/upload-csv`, formData, {
         headers: { 'Content-Type': 'multipart/form-data' }
       });
       alert(`Successfully processed ${res.data.inserted_count} Slack reviews!`);
@@ -63,10 +95,12 @@ export default function App() {
 
   const handleClear = async () => {
     if (window.confirm("Are you sure you want to clear ALL data? This cannot be undone.")) {
-      await axios.delete(`${API_URL}/reviews/clear`);
-      setActiveFilter(null);
-      setSearchQuery("");
-      fetchReviews();
+      try {
+        await api.delete(`${API_URL}/reviews/clear`);
+        setActiveFilter(null);
+        setSearchQuery("");
+        await fetchReviews();
+      } catch { alert("Unable to clear reviews."); }
     }
   };
 
@@ -74,7 +108,7 @@ export default function App() {
   const handleDeleteSource = async (source) => {
     if (window.confirm(`Are you sure you want to delete all data imported from "${source}"?`)) {
       try {
-        await axios.delete(`${API_URL}/reviews/source/${source}`);
+        await api.delete(`${API_URL}/reviews/source/${encodeURIComponent(source)}`);
         setActiveFilter(null);
         fetchReviews();
       } catch (err) {
@@ -130,13 +164,15 @@ export default function App() {
       return;
     }
     const headers = ["Sentiment", "Review Text", "Extracted Features", "Source File"];
-    const csvRows = displayedReviews.map(r => {
-      const sentiment = r.sentiment || "unknown";
-      const text = r.text ? `"${r.text.replace(/"/g, '""')}"` : "";
-      const features = r.features && r.features.length ? `"${r.features.join(", ")}"` : "none";
-      const source = r.source_file ? `"${r.source_file}"` : "unknown";
-      return `${sentiment},${text},${features},${source}`;
-    });
+    // Neutralize spreadsheet formulas, then escape CSV delimiters and quotes.
+    const csvCell = (value) => {
+      let cell = String(value ?? '');
+      if (/^[\s\uFEFF]*[=+@-]/.test(cell) || /^[\t\r\n]/.test(cell)) cell = "'" + cell;
+      return '"' + cell.replace(/"/g, '""') + '"';
+    };
+    const csvRows = displayedReviews.map(r => [
+      r.sentiment || 'unknown', r.text, (r.features || []).join(', '), r.source_file || 'unknown'
+    ].map(csvCell).join(','));
     const csvContent = [headers.join(","), ...csvRows].join("\n");
     const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
@@ -147,6 +183,22 @@ export default function App() {
     link.click();
     document.body.removeChild(link);
   };
+
+  if (!accessKey) return (
+    <main className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
+      <form onSubmit={unlock} className="bg-white border border-slate-200 rounded-2xl p-6 max-w-md w-full space-y-4">
+        <h1 className="text-xl font-bold">Slack PM Dashboard</h1>
+        <p className="text-sm text-slate-600">Enter the operator access key to view or manage reviews.</p>
+        <label className="block text-sm font-medium" htmlFor="accessKey">Access key</label>
+        <input id="accessKey" type="password" value={keyInput} onChange={e => setKeyInput(e.target.value)}
+          required autoComplete="off" className="w-full border rounded-lg p-3" />
+        {authError && <p role="alert" className="text-rose-700 text-sm">{authError}</p>}
+        <button disabled={loading} className="bg-purple-700 text-white rounded-lg p-3 w-full" type="submit">
+          {loading ? 'Checking…' : 'Unlock dashboard'}
+        </button>
+      </form>
+    </main>
+  );
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 font-sans p-4 md:p-8">
@@ -161,7 +213,8 @@ export default function App() {
             </h1>
             <p className="text-sm text-slate-500 mt-1">Real-time sentiment & taxonomy telemetry for Reliability PMs</p>
           </div>
-          <div className="flex gap-3">
+          <div className="flex flex-wrap gap-3">
+            <button onClick={lock} className="px-4 py-2 border border-slate-200 rounded-lg text-sm font-medium">Lock</button>
             <button onClick={fetchReviews} className="flex items-center gap-2 px-4 py-2 bg-slate-100 text-slate-700 rounded-lg hover:bg-slate-200 text-sm font-medium transition-colors">
               <RefreshCw size={16} className={loading ? "animate-spin" : ""} /> Refresh
             </button>

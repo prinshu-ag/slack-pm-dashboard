@@ -1,25 +1,26 @@
 import os
 import io
 import pandas as pd
-from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi import FastAPI, UploadFile, File, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from pymongo import MongoClient
 from dotenv import load_dotenv
 
 from data_processor import clean_slack_data
 from ml_engine import process_review
+from security import require_operator, allowed_origins
 
 load_dotenv()
 
-app = FastAPI(title="Slack PM Sentiment API")
+app = FastAPI(title="Slack PM Sentiment API", dependencies=[Depends(require_operator)], docs_url=None, redoc_url=None, openapi_url=None)
 
 # Enable CORS for React frontend communication
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=allowed_origins(),
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 # Database setup with fallback for offline/local testing
@@ -36,18 +37,20 @@ if MONGO_URI and "mongodb+srv" in MONGO_URI:
         use_mongo = True
         print("Connected successfully to MongoDB Atlas!")
     except Exception as e:
-        print(f"MongoDB Connection failed: {e}. Falling back to in-memory store.")
+        print("MongoDB connection failed. Falling back to in-memory store.")
 
 # Fallback in-memory list if MongoDB isn't active
 memory_db = []
 
 class SingleReviewInput(BaseModel):
-    text: str
+    text: str = Field(min_length=1, max_length=5000)
 
 @app.post("/api/analyze")
 async def analyze_single(input_data: SingleReviewInput):
     """Analyzes a single review submitted via text input."""
-    result = process_review(input_data.text, source_file="manual_entry")
+    if not input_data.text.strip():
+        raise HTTPException(status_code=400, detail="Review cannot be blank.")
+    result = process_review(input_data.text.strip(), source_file="manual_entry")
     
     if use_mongo:
         collection.insert_one(result.copy())
@@ -59,12 +62,22 @@ async def analyze_single(input_data: SingleReviewInput):
 @app.post("/api/upload-csv")
 async def upload_csv(file: UploadFile = File(...)):
     """Processes a CSV upload through the Pandas ETL pipeline and ML Engine."""
-    if not file.filename.endswith('.csv'):
+    if not file.filename or not file.filename.lower().endswith('.csv'):
         raise HTTPException(status_code=400, detail="Only CSV files are supported.")
 
-    contents = await file.read()
-    # The fix: safely skip broken CSV rows instead of crashing
-    df = pd.read_csv(io.BytesIO(contents), on_bad_lines='skip')
+    max_bytes = 2 * 1024 * 1024
+    try:
+        contents = await file.read(max_bytes + 1)
+    finally:
+        await file.close()
+    if len(contents) > max_bytes:
+        raise HTTPException(status_code=413, detail='CSV must be at most 2 MB.')
+    try:
+        df = pd.read_csv(io.BytesIO(contents), on_bad_lines='error', nrows=2001)
+    except (pd.errors.ParserError, pd.errors.EmptyDataError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail='Invalid CSV file.')
+    if len(df) > 2000:
+        raise HTTPException(status_code=413, detail='CSV must contain at most 2,000 rows.')
 
     # Auto-detect the text column (e.g., 'review_text', 'review', 'text', 'comment')
     text_col = None
@@ -76,7 +89,13 @@ async def upload_csv(file: UploadFile = File(...)):
     
     if not text_col:
         # Default to the first text column if no standard name is matched
-        text_col = df.select_dtypes(include=['object']).columns[0]
+        candidates = df.select_dtypes(include=['object', 'string']).columns
+        if len(candidates) == 0:
+            raise HTTPException(status_code=400, detail='CSV needs a text column.')
+        text_col = candidates[0]
+
+    if df[text_col].dropna().astype(str).str.len().gt(5000).any():
+        raise HTTPException(status_code=400, detail='Each review must be at most 5,000 characters.')
 
     # 1. Run through ETL Pipeline (data_processor.py)
     cleaned_df = clean_slack_data(df, text_column=text_col)
